@@ -1,3 +1,6 @@
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+
 namespace CursorCrosshair;
 
 internal sealed class TrayApplicationContext : ApplicationContext
@@ -6,20 +9,44 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private readonly NotifyIcon _trayIcon;
     private readonly Icon _trayIconImage;
     private readonly ToolStripMenuItem _toggleItem;
-    private readonly CrosshairOverlayForm _overlay;
+    private readonly ToolStripMenuItem _drawingItem;
+    private readonly ContextMenuStrip _menu;
+    private readonly InkStrokes _ink = new();
+    private readonly List<CrosshairOverlayForm> _overlays = [];
+    private readonly GlobalHotkeys _hotkeys;
+    private readonly GlobalInputHooks _inputHooks;
     private readonly System.Windows.Forms.Timer _cursorTimer;
+    private bool _isDrawingEnabled;
+    private bool _dialogOpen;
     private bool _isExiting;
 
     public TrayApplicationContext()
     {
         _settings = UserSettings.Load();
-        _overlay = new CrosshairOverlayForm(_settings.CrosshairColor);
+        _hotkeys = new GlobalHotkeys();
+        _hotkeys.DrawingPressed += ToggleDrawing;
+        _hotkeys.CapturePressed += QueueCapture;
+
+        _inputHooks = new GlobalInputHooks();
+        _inputHooks.StrokeStarted += _ink.Start;
+        _inputHooks.StrokeContinued += _ink.Extend;
+        _inputHooks.StrokeEnded += _ink.Extend;
+        _inputHooks.EscapePressed += () => _hotkeys.BeginInvoke(ConfirmClearStrokes);
 
         _toggleItem = new ToolStripMenuItem("顯示十字線", null, (_, _) => SetEnabled(!_settings.IsEnabled));
+        _drawingItem = new ToolStripMenuItem("開始／恢復塗鴉", null, (_, _) => ToggleDrawing())
+        {
+            ShortcutKeyDisplayString = _hotkeys.DrawingRegistered ? "Ctrl+Shift+P" : "快捷鍵無法使用"
+        };
         var colorItem = new ToolStripMenuItem("設定十字線顏色…", null, (_, _) => ChooseColor());
+        var captureItem = new ToolStripMenuItem("擷取畫面…", null, (_, _) => QueueCapture())
+        {
+            ShortcutKeyDisplayString = _hotkeys.CaptureRegistered ? "Ctrl+Shift+S" : "快捷鍵無法使用"
+        };
         var exitItem = new ToolStripMenuItem("結束", null, (_, _) => ExitApplication());
-        var menu = new ContextMenuStrip();
-        menu.Items.AddRange([_toggleItem, colorItem, new ToolStripSeparator(), exitItem]);
+        _menu = new ContextMenuStrip();
+        _menu.Items.AddRange([_toggleItem, _drawingItem, colorItem, captureItem, new ToolStripSeparator(), exitItem]);
+        _menu.VisibleChanged += (_, _) => UpdateInputCapture();
 
         _trayIconImage = Icon.ExtractAssociatedIcon(Application.ExecutablePath)
             ?? (Icon)SystemIcons.Application.Clone();
@@ -27,7 +54,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         {
             Icon = _trayIconImage,
             Text = "滑鼠十字線",
-            ContextMenuStrip = menu,
+            ContextMenuStrip = _menu,
             Visible = true
         };
         _trayIcon.DoubleClick += (_, _) => SetEnabled(!_settings.IsEnabled);
@@ -37,28 +64,36 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _cursorTimer.Start();
 
         SetEnabled(_settings.IsEnabled, save: false);
-        UpdateOverlay();
     }
 
     private void ChooseColor()
     {
-        using var dialog = new ColorDialog
-        {
-            Color = _settings.CrosshairColor,
-            FullOpen = true,
-            AnyColor = true,
-            AllowFullOpen = true
-        };
-
-        if (dialog.ShowDialog() != DialogResult.OK)
+        if (_dialogOpen || _isExiting)
         {
             return;
         }
 
-        _settings.CrosshairColor = dialog.Color;
-        _settings.Save();
-        _overlay.SetCrosshair(_settings.CrosshairColor);
-        UpdateOverlay();
+        SetDialogOpen(true);
+        try
+        {
+            using var dialog = new ColorDialog
+            {
+                Color = _settings.CrosshairColor,
+                FullOpen = true,
+                AnyColor = true,
+                AllowFullOpen = true
+            };
+
+            if (dialog.ShowDialog() == DialogResult.OK)
+            {
+                _settings.CrosshairColor = dialog.Color;
+                _settings.Save();
+            }
+        }
+        finally
+        {
+            SetDialogOpen(false);
+        }
     }
 
     private void SetEnabled(bool enabled, bool save = true)
@@ -74,25 +109,223 @@ internal sealed class TrayApplicationContext : ApplicationContext
         UpdateOverlay();
     }
 
-    private void UpdateOverlay()
+    private void ToggleDrawing()
     {
-        if (_isExiting || !_settings.IsEnabled)
+        if (_isExiting || _dialogOpen)
         {
-            _overlay.Hide();
             return;
         }
 
-        var cursor = Cursor.Position;
-        var screen = Screen.FromPoint(cursor);
-        if (_overlay.Bounds != screen.Bounds)
+        var enabled = !_isDrawingEnabled;
+        if (enabled && !_inputHooks.Start(out var error))
         {
-            _overlay.Bounds = screen.Bounds;
+            SetDialogOpen(true);
+            try
+            {
+                MessageBox.Show($"無法啟用塗鴉模式：{error}", "滑鼠十字線",
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            finally
+            {
+                SetDialogOpen(false);
+            }
+
+            return;
         }
 
-        _overlay.SetCursorPosition(new Point(cursor.X - screen.Bounds.X, cursor.Y - screen.Bounds.Y));
-        if (!_overlay.Visible)
+        _isDrawingEnabled = enabled;
+        _drawingItem.Checked = enabled;
+        _drawingItem.Text = enabled
+            ? "暫停塗鴉"
+            : "開始／恢復塗鴉";
+
+        UpdateInputCapture();
+        UpdateOverlay();
+    }
+
+    private void ConfirmClearStrokes()
+    {
+        if (_isExiting || !_isDrawingEnabled || _dialogOpen || _menu.Visible)
         {
-            _overlay.Show();
+            return;
+        }
+
+        SetDialogOpen(true);
+
+        try
+        {
+            var result = MessageBox.Show(
+                "是否清除畫面上的所有塗鴉？",
+                "清除塗鴉",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question,
+                MessageBoxDefaultButton.Button2);
+
+            if (result == DialogResult.Yes)
+            {
+                _ink.Clear();
+            }
+        }
+        finally
+        {
+            SetDialogOpen(false);
+        }
+    }
+
+    private void QueueCapture()
+    {
+        if (!_dialogOpen && !_isExiting)
+        {
+            _hotkeys.BeginInvoke(CaptureScreenshot);
+        }
+    }
+
+    private void CaptureScreenshot()
+    {
+        if (_isExiting || _dialogOpen)
+        {
+            return;
+        }
+
+        SetDialogOpen(true);
+
+        try
+        {
+            _menu.Close();
+            DwmFlush();
+            using var screenshot = CaptureDesktopWithInk();
+            using var dialog = new SaveFileDialog
+            {
+                AddExtension = true,
+                DefaultExt = "png",
+                FileName = $"MouseCursorTool_{DateTime.Now:yyyyMMdd_HHmmss}.png",
+                Filter = "PNG 圖片 (*.png)|*.png",
+                FilterIndex = 1,
+                InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.MyPictures),
+                OverwritePrompt = true,
+                Title = "擷取畫面"
+            };
+
+            if (dialog.ShowDialog() == DialogResult.OK)
+            {
+                screenshot.Save(dialog.FileName, ImageFormat.Png);
+            }
+        }
+        catch (Exception exception)
+        {
+            MessageBox.Show(
+                $"擷取畫面失敗：{exception.Message}",
+                "滑鼠十字線",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Error);
+        }
+        finally
+        {
+            SetDialogOpen(false);
+        }
+    }
+
+    private Bitmap CaptureDesktopWithInk()
+    {
+        var screens = Screen.AllScreens;
+        if (screens.Length == 0)
+        {
+            throw new InvalidOperationException("找不到可擷取的螢幕範圍。");
+        }
+
+        var virtualBounds = screens.Select(screen => screen.Bounds).Aggregate(Rectangle.Union);
+        if (virtualBounds.Width <= 0 || virtualBounds.Height <= 0)
+        {
+            throw new InvalidOperationException("找不到可擷取的螢幕範圍。");
+        }
+
+        var bitmap = new Bitmap(virtualBounds.Width, virtualBounds.Height, PixelFormat.Format32bppRgb);
+        try
+        {
+            using var graphics = Graphics.FromImage(bitmap);
+            graphics.Clear(Color.Black);
+
+            foreach (var screen in screens)
+            {
+                var destination = new Point(
+                    screen.Bounds.Left - virtualBounds.Left,
+                    screen.Bounds.Top - virtualBounds.Top);
+                graphics.CopyFromScreen(
+                    screen.Bounds.Location,
+                    destination,
+                    screen.Bounds.Size,
+                    CopyPixelOperation.SourceCopy);
+            }
+
+            _ink.Draw(graphics, virtualBounds.Location, virtualBounds, _settings.CrosshairColor, antialias: true);
+            return bitmap;
+        }
+        catch
+        {
+            bitmap.Dispose();
+            throw;
+        }
+    }
+
+    private void SetDialogOpen(bool open)
+    {
+        _dialogOpen = open;
+        UpdateInputCapture();
+        UpdateOverlay();
+    }
+
+    private void UpdateInputCapture()
+    {
+        var enabled = !_isExiting && _isDrawingEnabled && !_dialogOpen && !_menu.Visible;
+        _inputHooks.MouseCaptureEnabled = enabled;
+        _inputHooks.EscapeEnabled = enabled;
+    }
+
+    private void UpdateOverlay()
+    {
+        if (_isExiting || _dialogOpen || (!_settings.IsEnabled && !_ink.HasStrokes))
+        {
+            foreach (var overlay in _overlays)
+            {
+                overlay.Hide();
+            }
+
+            return;
+        }
+
+        RefreshScreens();
+        var inkBounds = _ink.TakePaintBounds();
+        Point? cursor = _settings.IsEnabled ? Cursor.Position : null;
+        foreach (var overlay in _overlays)
+        {
+            overlay.SetCrosshairColor(_settings.CrosshairColor);
+            overlay.SetCursorPosition(cursor);
+            overlay.InvalidateInk(inkBounds);
+            if (!overlay.Visible)
+            {
+                overlay.Show();
+                overlay.Invalidate();
+            }
+        }
+    }
+
+    private void RefreshScreens()
+    {
+        var screens = Screen.AllScreens;
+        if (_overlays.Select(overlay => overlay.ScreenBounds).SequenceEqual(screens.Select(screen => screen.Bounds)))
+        {
+            return;
+        }
+
+        foreach (var overlay in _overlays)
+        {
+            overlay.Dispose();
+        }
+
+        _overlays.Clear();
+        foreach (var screen in screens)
+        {
+            _overlays.Add(new CrosshairOverlayForm(screen.Bounds, _ink, _settings.CrosshairColor));
         }
     }
 
@@ -104,13 +337,23 @@ internal sealed class TrayApplicationContext : ApplicationContext
         }
 
         _isExiting = true;
+        _inputHooks.Dispose();
         _cursorTimer.Stop();
         _cursorTimer.Dispose();
-        _overlay.Close();
-        _overlay.Dispose();
+        foreach (var overlay in _overlays)
+        {
+            overlay.Dispose();
+        }
+
+        _ink.Dispose();
+        _hotkeys.Dispose();
         _trayIcon.Visible = false;
         _trayIcon.Dispose();
+        _menu.Dispose();
         _trayIconImage.Dispose();
         ExitThread();
     }
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmFlush();
 }

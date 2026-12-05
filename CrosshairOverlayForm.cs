@@ -1,44 +1,66 @@
-using System.Drawing.Drawing2D;
-
 namespace CursorCrosshair;
 
 internal sealed class CrosshairOverlayForm : Form
 {
-    private static readonly Color TransparentColor = Color.Magenta;
-    private Point _cursorPosition;
-    private Color _crosshairColor;
+    private readonly InkStrokes _ink;
+    private Point? _cursorPosition;
+    private Color _color;
 
-    public CrosshairOverlayForm(Color crosshairColor)
+    public CrosshairOverlayForm(Rectangle screenBounds, InkStrokes ink, Color color)
     {
-        _crosshairColor = crosshairColor;
+        ScreenBounds = screenBounds;
+        _ink = ink;
 
+        AutoScaleMode = AutoScaleMode.None;
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual;
-        BackColor = TransparentColor;
-        TransparencyKey = TransparentColor;
         TopMost = true;
-        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
-
-        var screen = Screen.PrimaryScreen ?? Screen.AllScreens[0];
-        Bounds = screen.Bounds;
+        DoubleBuffered = true;
+        Bounds = screenBounds;
+        SetCrosshairColor(color);
     }
 
-    public void SetCrosshair(Color color)
-    {
-        _crosshairColor = color;
-        Invalidate();
-    }
+    public Rectangle ScreenBounds { get; }
 
-    public void SetCursorPosition(Point position)
+    public void SetCrosshairColor(Color color)
     {
-        if (_cursorPosition == position)
+        if (_color == color)
         {
             return;
         }
 
-        _cursorPosition = position;
+        _color = color;
+        var key = color.ToArgb() == Color.Magenta.ToArgb() ? Color.Cyan : Color.Magenta;
+        BackColor = key;
+        TransparencyKey = key;
         Invalidate();
+    }
+
+    public void SetCursorPosition(Point? position)
+    {
+        Point? local = position is Point point && ScreenBounds.Contains(point)
+            ? new Point(point.X - ScreenBounds.Left, point.Y - ScreenBounds.Top)
+            : null;
+
+        if (_cursorPosition == local)
+        {
+            return;
+        }
+
+        InvalidateCrosshair(_cursorPosition);
+        _cursorPosition = local;
+        InvalidateCrosshair(local);
+    }
+
+    public void InvalidateInk(Rectangle screenArea)
+    {
+        var area = Rectangle.Intersect(screenArea, ScreenBounds);
+        if (area.Width > 0 && area.Height > 0)
+        {
+            area.Offset(-ScreenBounds.Left, -ScreenBounds.Top);
+            Invalidate(area);
+        }
     }
 
     protected override CreateParams CreateParams
@@ -61,9 +83,24 @@ internal sealed class CrosshairOverlayForm : Form
     {
         base.OnPaint(e);
 
-        e.Graphics.SmoothingMode = SmoothingMode.None;
-        using var pen = new Pen(_crosshairColor, 2f);
-        e.Graphics.DrawLine(pen, _cursorPosition.X, 0, _cursorPosition.X, ClientSize.Height);
-        e.Graphics.DrawLine(pen, 0, _cursorPosition.Y, ClientSize.Width, _cursorPosition.Y);
+        var screenClip = e.ClipRectangle;
+        screenClip.Offset(ScreenBounds.Location);
+        _ink.Draw(e.Graphics, ScreenBounds.Location, screenClip, _color, antialias: false);
+
+        if (_cursorPosition is Point cursor)
+        {
+            using var brush = new SolidBrush(_color);
+            e.Graphics.FillRectangle(brush, cursor.X, 0, 2, ClientSize.Height);
+            e.Graphics.FillRectangle(brush, 0, cursor.Y, ClientSize.Width, 2);
+        }
+    }
+
+    private void InvalidateCrosshair(Point? position)
+    {
+        if (position is Point cursor)
+        {
+            Invalidate(new Rectangle(cursor.X, 0, 2, ClientSize.Height));
+            Invalidate(new Rectangle(0, cursor.Y, ClientSize.Width, 2));
+        }
     }
 }
