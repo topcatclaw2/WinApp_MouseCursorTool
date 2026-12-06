@@ -14,9 +14,12 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private readonly InkStrokes _ink = new();
     private readonly List<CrosshairOverlayForm> _overlays = [];
     private readonly GlobalHotkeys _hotkeys;
+    private readonly DrawingToolbar _toolbar;
     private readonly GlobalInputHooks _inputHooks;
     private readonly System.Windows.Forms.Timer _cursorTimer;
     private bool _isDrawingEnabled;
+    private bool _isToolbarOpen;
+    private bool _eraserSelected;
     private bool _dialogOpen;
     private bool _isExiting;
 
@@ -27,11 +30,28 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _hotkeys.DrawingPressed += ToggleDrawing;
         _hotkeys.CapturePressed += QueueCapture;
 
-        _inputHooks = new GlobalInputHooks();
-        _inputHooks.StrokeStarted += _ink.Start;
+        _toolbar = new DrawingToolbar(_hotkeys.DrawingRegistered, _hotkeys.CaptureRegistered);
+        _toolbar.ToggleRequested += ToggleDrawing;
+        _toolbar.ChangeToolRequested += ToggleDrawingTool;
+        _toolbar.UndoRequested += UndoStroke;
+        _toolbar.CaptureRequested += QueueCapture;
+        _toolbar.ClearRequested += ConfirmClearStrokes;
+        _toolbar.CloseRequested += CloseDrawingToolbar;
+
+        _inputHooks = new GlobalInputHooks
+        {
+            ShouldPassLeftPress = point => _toolbar.Visible && _toolbar.Bounds.Contains(point)
+        };
+        _inputHooks.StrokeStarted += point => _ink.Start(point, _eraserSelected);
         _inputHooks.StrokeContinued += _ink.Extend;
-        _inputHooks.StrokeEnded += _ink.Extend;
-        _inputHooks.EscapePressed += () => _hotkeys.BeginInvoke(ConfirmClearStrokes);
+        _inputHooks.StrokeEnded += _ink.End;
+        _inputHooks.EscapePressed += () => _hotkeys.BeginInvoke(() =>
+        {
+            if (_isDrawingEnabled)
+            {
+                ConfirmClearStrokes();
+            }
+        });
 
         _toggleItem = new ToolStripMenuItem("顯示十字線", null, (_, _) => SetEnabled(!_settings.IsEnabled));
         _drawingItem = new ToolStripMenuItem("開始／恢復塗鴉", null, (_, _) => ToggleDrawing())
@@ -133,19 +153,51 @@ internal sealed class TrayApplicationContext : ApplicationContext
             return;
         }
 
+        var revealToolbar = !_isToolbarOpen;
+        _isToolbarOpen = true;
+        SetDrawingState(enabled);
+        if (revealToolbar)
+        {
+            _toolbar.ShowAtUpperRight(Screen.FromPoint(Cursor.Position).WorkingArea);
+        }
+    }
+
+    private void CloseDrawingToolbar()
+    {
+        _isToolbarOpen = false;
+        _ink.Clear();
+        SetDrawingState(false);
+        _toolbar.Hide();
+    }
+
+    private void SetDrawingState(bool enabled)
+    {
         _isDrawingEnabled = enabled;
         _drawingItem.Checked = enabled;
         _drawingItem.Text = enabled
             ? "暫停塗鴉"
             : "開始／恢復塗鴉";
 
+        _toolbar.SetDrawingState(enabled);
         UpdateInputCapture();
+        UpdateOverlay();
+    }
+
+    private void ToggleDrawingTool()
+    {
+        _eraserSelected = !_eraserSelected;
+        _toolbar.SetTool(_eraserSelected);
+    }
+
+    private void UndoStroke()
+    {
+        _ink.Undo();
         UpdateOverlay();
     }
 
     private void ConfirmClearStrokes()
     {
-        if (_isExiting || !_isDrawingEnabled || _dialogOpen || _menu.Visible)
+        if (_isExiting || !_isToolbarOpen || _dialogOpen || _menu.Visible)
         {
             return;
         }
@@ -257,7 +309,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
                     CopyPixelOperation.SourceCopy);
             }
 
-            _ink.Draw(graphics, virtualBounds.Location, virtualBounds, _settings.CrosshairColor, antialias: true);
+            _ink.DrawOnScreenshot(graphics, virtualBounds, _settings.CrosshairColor);
             return bitmap;
         }
         catch
@@ -271,7 +323,21 @@ internal sealed class TrayApplicationContext : ApplicationContext
     {
         _dialogOpen = open;
         UpdateInputCapture();
+        if (_isExiting)
+        {
+            return;
+        }
+
+        if (open)
+        {
+            _toolbar.Hide();
+        }
+
         UpdateOverlay();
+        if (!open && _isToolbarOpen)
+        {
+            _toolbar.Show();
+        }
     }
 
     private void UpdateInputCapture()
@@ -279,10 +345,19 @@ internal sealed class TrayApplicationContext : ApplicationContext
         var enabled = !_isExiting && _isDrawingEnabled && !_dialogOpen && !_menu.Visible;
         _inputHooks.MouseCaptureEnabled = enabled;
         _inputHooks.EscapeEnabled = enabled;
+        if (!enabled)
+        {
+            _ink.Finish();
+        }
     }
 
     private void UpdateOverlay()
     {
+        if (!_isExiting)
+        {
+            _toolbar.SetUndoAvailable(_ink.CanUndo);
+        }
+
         if (_isExiting || _dialogOpen || (!_settings.IsEnabled && !_ink.HasStrokes))
         {
             foreach (var overlay in _overlays)
@@ -296,6 +371,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         RefreshScreens();
         var inkBounds = _ink.TakePaintBounds();
         Point? cursor = _settings.IsEnabled ? Cursor.Position : null;
+        var showedOverlay = false;
         foreach (var overlay in _overlays)
         {
             overlay.SetCrosshairColor(_settings.CrosshairColor);
@@ -305,7 +381,13 @@ internal sealed class TrayApplicationContext : ApplicationContext
             {
                 overlay.Show();
                 overlay.Invalidate();
+                showedOverlay = true;
             }
+        }
+
+        if (showedOverlay)
+        {
+            _toolbar.RaiseWithoutActivation();
         }
     }
 
@@ -346,6 +428,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         }
 
         _ink.Dispose();
+        _toolbar.Dispose();
         _hotkeys.Dispose();
         _trayIcon.Visible = false;
         _trayIcon.Dispose();

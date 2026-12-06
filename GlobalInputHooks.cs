@@ -35,6 +35,7 @@ internal sealed class GlobalInputHooks : IDisposable
     public event Action<Point>? StrokeEnded;
     public event Action? EscapePressed;
     public bool EscapeEnabled { get; set; }
+    public Func<Point, bool>? ShouldPassLeftPress { get; init; }
 
     public bool MouseCaptureEnabled
     {
@@ -105,10 +106,14 @@ internal sealed class GlobalInputHooks : IDisposable
             var nativeMessage = message.ToInt32();
             if (nativeMessage == WmLeftButtonDown && _mouseCaptureEnabled)
             {
-                _capturedPress = true;
-                _strokeInProgress = true;
-                StrokeStarted?.Invoke(ReadPoint(data));
-                return new IntPtr(1);
+                var point = ReadPoint(data);
+                if (ShouldPassLeftPress?.Invoke(point) != true)
+                {
+                    _capturedPress = true;
+                    _strokeInProgress = true;
+                    StrokeStarted?.Invoke(point);
+                    return new IntPtr(1);
+                }
             }
 
             if (nativeMessage == WmMouseMove && _strokeInProgress)

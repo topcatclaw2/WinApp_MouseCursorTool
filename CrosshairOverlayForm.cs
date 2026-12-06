@@ -85,7 +85,7 @@ internal sealed class CrosshairOverlayForm : Form
 
         var screenClip = e.ClipRectangle;
         screenClip.Offset(ScreenBounds.Location);
-        _ink.Draw(e.Graphics, ScreenBounds.Location, screenClip, _color, antialias: false);
+        _ink.DrawOverlay(e.Graphics, ScreenBounds.Location, screenClip, _color, TransparencyKey);
 
         if (_cursorPosition is Point cursor)
         {
